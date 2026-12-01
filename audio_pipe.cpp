@@ -102,7 +102,7 @@ int AudioPipe::lws_callback(struct lws *wsi,
       {
         AudioPipe* ap = *ppAp;
         if (!ap) {
-          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CLOSED %s unable to find wsi %p..\n", ap->m_uuid.c_str(), wsi); 
+          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CLOSED unable to find wsi %p..\n", wsi);
           return 0;
         }
         if (ap->m_state == LWS_CLIENT_DISCONNECTING) {
@@ -128,7 +128,7 @@ int AudioPipe::lws_callback(struct lws *wsi,
       {
         AudioPipe* ap = *ppAp;
         if (!ap) {
-          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE %s unable to find wsi %p..\n", ap->m_uuid.c_str(), wsi); 
+          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE unable to find wsi %p..\n", wsi);
           return 0;
         }
 
@@ -138,25 +138,25 @@ int AudioPipe::lws_callback(struct lws *wsi,
         }
 
         if (lws_is_first_fragment(wsi)) {
-          // allocate a buffer for the entire chunk of memory needed
-          assert(nullptr == ap->m_recv_buf);
-          size_t bufLen = len + lws_remaining_packet_payload(wsi);
-          ap->m_recv_buf = new uint8_t[bufLen];
-          ap->m_recv_buf_ptr = ap->m_recv_buf;
+          // 动态缓冲区：clear 后按当前帧大小预分配（仅性能提示，不限制上限）
+          ap->m_recv_buf.clear();
+          size_t estimated = len + lws_remaining_packet_payload(wsi);
+          if (estimated > 0) {
+            ap->m_recv_buf.reserve(estimated);
+          }
         }
 
-        assert(nullptr != ap->m_recv_buf);
         if (len > 0) {
-          // if we got any data, append it to the buffer
-          memcpy(ap->m_recv_buf_ptr, in, len);
-          ap->m_recv_buf_ptr += len;
+          // vector 自动扩容，绝不可能越界
+          const uint8_t* data = static_cast<const uint8_t*>(in);
+          ap->m_recv_buf.insert(ap->m_recv_buf.end(), data, data + len);
         }
 
         if (lws_is_final_fragment(wsi)) {
-          std::string msg((char *)ap->m_recv_buf, ap->m_recv_buf_ptr - ap->m_recv_buf);
+          std::string msg(reinterpret_cast<const char*>(ap->m_recv_buf.data()), ap->m_recv_buf.size());
           ap->m_callback(ap->m_uuid.c_str(), AudioPipe::MESSAGE, msg.c_str());
-          delete [] ap->m_recv_buf;
-          ap->m_recv_buf = ap->m_recv_buf_ptr = nullptr;
+          ap->m_recv_buf.clear();
+          ap->m_recv_buf.shrink_to_fit();
         }
       }
       break;
@@ -165,10 +165,9 @@ int AudioPipe::lws_callback(struct lws *wsi,
       {
         AudioPipe* ap = *ppAp;
         if (!ap) {
-          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_WRITEABLE %s unable to find wsi %p..\n", ap->m_uuid.c_str(), wsi); 
+          lwsl_err("AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_WRITEABLE unable to find wsi %p..\n", wsi);
           return 0;
         }
-
         // check for graceful close - send a zero length binary frame
         if (ap->isGracefulShutdown()) {
           lwsl_notice("%s graceful shutdown - sending zero length binary frame to flush any final responses\n", ap->m_uuid.c_str());
@@ -181,19 +180,16 @@ int AudioPipe::lws_callback(struct lws *wsi,
         {
           std::lock_guard<std::mutex> lk(ap->m_text_mutex);
           if (ap->m_metadata.length() > 0) {
-            uint8_t buf[ap->m_metadata.length() + LWS_PRE];
-            memcpy(buf + LWS_PRE, ap->m_metadata.c_str(), ap->m_metadata.length());
-            int n = ap->m_metadata.length();
-            int m = lws_write(wsi, buf + LWS_PRE, n, LWS_WRITE_TEXT);
+            // 用 vector 堆分配替代 VLA 栈分配
+            std::vector<uint8_t> buf(ap->m_metadata.length() + LWS_PRE);
+            memcpy(buf.data() + LWS_PRE, ap->m_metadata.c_str(), ap->m_metadata.length());
+            int n = static_cast<int>(ap->m_metadata.length());
+            int m = lws_write(wsi, buf.data() + LWS_PRE, n, LWS_WRITE_TEXT);
             ap->m_metadata.clear();
             if (m < n) {
               return -1;
             }
-
-            // there may be audio data, but only one write per writeable event
-            // get it next time
             lws_callback_on_writable(wsi);
-
             return 0;
           }
         }
@@ -436,7 +432,7 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port, cons
   int sslFlags, size_t bufLen, size_t minFreespace, const char* username, const char* password, notifyHandler_t callback) :
   m_uuid(uuid), m_host(host), m_port(port), m_path(path), m_sslFlags(sslFlags),
   m_audio_buffer_min_freespace(minFreespace), m_audio_buffer_max_len(bufLen), m_gracefulShutdown(false),
-  m_audio_buffer_write_offset(LWS_PRE), m_recv_buf(nullptr), m_recv_buf_ptr(nullptr), 
+  m_audio_buffer_write_offset(LWS_PRE),
   m_state(LWS_CLIENT_IDLE), m_wsi(nullptr), m_vhd(nullptr), m_callback(callback) {
 
   if (username && password) {
@@ -448,7 +444,7 @@ AudioPipe::AudioPipe(const char* uuid, const char* host, unsigned int port, cons
 }
 AudioPipe::~AudioPipe() {
   if (m_audio_buffer) delete [] m_audio_buffer;
-  if (m_recv_buf) delete [] m_recv_buf;
+  //if (m_recv_buf) delete [] m_recv_buf;
 }
 
 void AudioPipe::connect(void) {
